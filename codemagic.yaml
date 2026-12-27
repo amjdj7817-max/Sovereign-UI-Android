@@ -1,8 +1,8 @@
 workflows:
   android-build:
-    name: Sovereign UI Android Build
+    name: Android Debug APK Build
     max_build_duration: 60
-    instance_type: linux
+    instance_type: linux_x2
     environment:
       java: 17
     triggering:
@@ -11,17 +11,23 @@ workflows:
       branch_patterns:
         - pattern: main
           include: true
+        - pattern: master
+          include: true
+    cache:
+      cache_paths:
+        - $HOME/.gradle/caches
+        - $HOME/.gradle/wrapper
     scripts:
-      - name: Install Gradle
+      - name: Set up Android SDK platform
         script: |
-          apt-get update && apt-get install -y gradle
-      - name: Generate Gradle Wrapper
+          if [ -n "${ANDROID_SDK_ROOT:-}" ] && command -v sdkmanager >/dev/null 2>&1; then
+            yes | sdkmanager --licenses > /dev/null 2>&1 || true
+            sdkmanager "platform-tools" "platforms;android-36.1" || sdkmanager "platform-tools" "platforms;android-36"
+          fi
+      - name: Build Android Debug APK
         script: |
-          gradle wrapper
-      - name: Build Android APK
-        script: |
-          chmod +x gradlew
-          ./gradlew assembleDebug
+          chmod +x build.sh
+          bash build.sh assembleDebug
     artifacts:
       - app/build/outputs/apk/debug/*.apk
     publishing:
