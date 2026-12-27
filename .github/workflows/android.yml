@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       build_type:
-        description: "Build type to generate"
+        description: "نوع البناء (debug أو release)"
         required: false
         default: "debug"
         type: choice
@@ -25,38 +25,93 @@ concurrency:
 
 jobs:
   build:
-    name: Build APK
+    name: Build Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
+      # 1. سحب كود المشروع من GitHub
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. التحقق من وجود ملفات المشروع الأساسية
+      - name: Verify project structure
+        run: |
+          for file in gradlew settings.gradle.kts build.gradle.kts app/build.gradle.kts gradle/libs.versions.toml gradle/wrapper/gradle-wrapper.properties gradle/wrapper/gradle-wrapper.jar; do
+            if [ ! -f "$file" ]; then
+              echo "ERROR: Missing required file: $file" >&2
+              exit 1
+            fi
+          done
+          echo "All required Gradle project files are present."
+
+      # 3. تثبيت Java JDK 17 (مطلوب لـ AGP 9.1.1 و Gradle 9.3.1)
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           java-version: "17"
           distribution: "temurin"
 
+      # 4. إعداد Android SDK
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Accept Android SDK licenses & install required platform
+      # 5. قبول التراخيص وتثبيت منصة Android 36.1 المطلوبة
+      - name: Accept licenses and install Android SDK packages
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          { yes || true; } | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platform-tools" "platforms;android-36.1" || sdkmanager "platform-tools" "platforms;android-36"
 
-      - name: Set up Gradle cache
+      # 6. تفعيل التخزين المؤقت لـ Gradle لتسريع البناءات القادمة
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # 7. إصلاح نهايات الأسطر وصلاحية التشغيل لملف gradlew
+      - name: Prepare Gradle Wrapper
+        run: |
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+          ./gradlew --version --no-daemon
+
+      # 8. تجهيز ملف debug.keystore المطلوب في signingConfigs.debugConfig
+      - name: Ensure debug keystore exists
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' }}
+        run: |
+          if [ ! -f "debug.keystore" ]; then
+            if [ -f "debug.keystore.base64" ]; then
+              echo "Decoding debug.keystore from debug.keystore.base64..."
+              tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
+            else
+              echo "Generating standard Android debug.keystore..."
+              keytool -genkeypair -noprompt \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
+      # 9. التحقق من ملف المتغيرات البيئية (Secrets Gradle Plugin)
+      - name: Ensure env defaults file exists
+        run: |
+          if [ ! -f ".env" ] && [ ! -f ".env.example" ]; then
+            touch .env.example
+          fi
+
+      # 10. بناء نسخة Debug APK
       - name: Build Debug APK
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' }}
         run: |
-          chmod +x build.sh
-          bash build.sh assembleDebug
+          ./gradlew :app:assembleDebug --stacktrace --no-daemon
+          echo "Generated Debug APK(s):"
+          ls -lh app/build/outputs/apk/debug/
 
-      - name: Upload Debug APK artifact
+      # 11. رفع ملف Debug APK للتحميل من صفحة GitHub Actions
+      - name: Upload Debug APK
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' }}
         uses: actions/upload-artifact@v4
         with:
@@ -65,17 +120,19 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Decode Release Keystore (if configured)
+      # 12. تجهيز مفتاح التوقيع للنسخة النهائية (عند اختيار release يدوياً فقط)
+      - name: Decode Release Keystore
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_type == 'release' }}
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
         run: |
           if [ -z "$RELEASE_KEYSTORE_BASE64" ]; then
-            echo "ERROR: RELEASE_KEYSTORE_BASE64 secret is not configured in repository settings." >&2
+            echo "ERROR: Add RELEASE_KEYSTORE_BASE64 in GitHub Repo Settings -> Secrets -> Actions." >&2
             exit 1
           fi
           echo "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "${{ github.workspace }}/my-upload-key.jks"
 
+      # 13. بناء نسخة Release APK (عند اختيار release يدوياً فقط)
       - name: Build Release APK
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_type == 'release' }}
         env:
@@ -83,10 +140,16 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          chmod +x build.sh
-          bash build.sh assembleRelease
+          if [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "ERROR: Add STORE_PASSWORD and KEY_PASSWORD in GitHub Repo Settings -> Secrets -> Actions." >&2
+            exit 1
+          fi
+          ./gradlew :app:assembleRelease --stacktrace --no-daemon
+          echo "Generated Release APK(s):"
+          ls -lh app/build/outputs/apk/release/
 
-      - name: Upload Release APK artifact
+      # 14. رفع ملف Release APK للتحميل
+      - name: Upload Release APK
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_type == 'release' }}
         uses: actions/upload-artifact@v4
         with:
