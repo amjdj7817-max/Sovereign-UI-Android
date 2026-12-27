@@ -30,11 +30,9 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      # 1. سحب كود المشروع من GitHub
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. التحقق من وجود ملفات المشروع الأساسية
       - name: Verify project structure
         run: |
           for file in gradlew settings.gradle.kts build.gradle.kts app/build.gradle.kts gradle/libs.versions.toml gradle/wrapper/gradle-wrapper.properties gradle/wrapper/gradle-wrapper.jar; do
@@ -45,35 +43,39 @@ jobs:
           done
           echo "All required Gradle project files are present."
 
-      # 3. تثبيت Java JDK 17 (مطلوب لـ AGP 9.1.1 و Gradle 9.3.1)
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           java-version: "17"
           distribution: "temurin"
 
-      # 4. إعداد Android SDK
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      # 5. قبول التراخيص وتثبيت منصة Android 36.1 المطلوبة
-      - name: Accept licenses and install Android SDK packages
+      - name: Configure Android SDK and install required platform
         run: |
-          { yes || true; } | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-36.1" || sdkmanager "platform-tools" "platforms;android-36"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
-      # 6. تفعيل التخزين المؤقت لـ Gradle لتسريع البناءات القادمة
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          { yes || true; } | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-36.1" || "$SDKMANAGER" "platform-tools" "platforms;android-36"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # 7. إصلاح نهايات الأسطر وصلاحية التشغيل لملف gradlew
       - name: Prepare Gradle Wrapper
         run: |
           sed -i 's/\r$//' gradlew
           chmod +x gradlew
           ./gradlew --version --no-daemon
 
-      # 8. تجهيز ملف debug.keystore المطلوب في signingConfigs.debugConfig
       - name: Ensure debug keystore exists
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' }}
         run: |
@@ -95,14 +97,12 @@ jobs:
             fi
           fi
 
-      # 9. التحقق من ملف المتغيرات البيئية (Secrets Gradle Plugin)
       - name: Ensure env defaults file exists
         run: |
           if [ ! -f ".env" ] && [ ! -f ".env.example" ]; then
             touch .env.example
           fi
 
-      # 10. بناء نسخة Debug APK
       - name: Build Debug APK
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' }}
         run: |
@@ -110,7 +110,6 @@ jobs:
           echo "Generated Debug APK(s):"
           ls -lh app/build/outputs/apk/debug/
 
-      # 11. رفع ملف Debug APK للتحميل من صفحة GitHub Actions
       - name: Upload Debug APK
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' }}
         uses: actions/upload-artifact@v4
@@ -120,7 +119,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # 12. تجهيز مفتاح التوقيع للنسخة النهائية (عند اختيار release يدوياً فقط)
       - name: Decode Release Keystore
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_type == 'release' }}
         env:
@@ -132,7 +130,6 @@ jobs:
           fi
           echo "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "${{ github.workspace }}/my-upload-key.jks"
 
-      # 13. بناء نسخة Release APK (عند اختيار release يدوياً فقط)
       - name: Build Release APK
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_type == 'release' }}
         env:
@@ -148,7 +145,6 @@ jobs:
           echo "Generated Release APK(s):"
           ls -lh app/build/outputs/apk/release/
 
-      # 14. رفع ملف Release APK للتحميل
       - name: Upload Release APK
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_type == 'release' }}
         uses: actions/upload-artifact@v4
